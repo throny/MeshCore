@@ -1,12 +1,10 @@
 # Build, test and release the observer firmware
 
 The observer firmware is the `SenseCap_Solar_repeater_observer` PlatformIO
-environment. The Bluetooth LE CoC log transport is the default: the
-environment sets `-D SENSECAP_OBSERVER_COC_CHANNELS=2` in its `build_flags`, so
-a plain `pio run -e SenseCap_Solar_repeater_observer` builds the CoC firmware
-(`v1.18.0-coc-dev`). The GATT-only legacy observer (`v1.18.0-obs544-dev`) is only built
-if the define is removed, for example with
-`PLATFORMIO_BUILD_FLAGS=-USENSECAP_OBSERVER_COC_CHANNELS`.
+environment as a Bluetooth LE L2CAP CoC log transport: the environment sets
+`-D SENSECAP_OBSERVER_TRANSPORT=1` and `-D SENSECAP_OBSERVER_COC_CHANNELS=2` in
+its `build_flags`, so a plain `pio run -e SenseCap_Solar_repeater_observer`
+builds it (`v1.19.0-coc-dev`).
 
 These are application-only images: they do not include a bootloader or
 SoftDevice update. Confirm your board and bootloader, back up your identity,
@@ -59,64 +57,11 @@ needs `g++`; it never touches Bluetooth hardware.
 These tests do not prove board compatibility, recovery, power use, or
 sustained radio performance.
 
-## Release
+## Version strings
 
-CI (`.github/workflows/observer-build.yml`) runs the tests and the release
-build on every push to `observer-coc`, uploading the files as the
-`observer-coc-release` artifact.
-
-Only a tag build reports a release version. `ver` prints
-`<version> (Build: <date>)`: for a tag it is exactly the tag and the date of
-the tagged commit (`v1.18.0-coc.2 (Build: 21 Nov 2026)`); any other build
-(local `pio run`, CI push) reports `v1.18.0-coc-dev` (CI adds `.<commit>`).
-The release script fails if the firmware does not contain the tag, or the
-commit date, as a complete string. Use tags of the form `vX.Y.Z-coc.N`.
-
-To publish, push a tag matching `v*-coc*` on the commit to release:
-
-```sh
-git tag v1.18.0-coc.2
-git push origin v1.18.0-coc.2
-```
-
-The workflow builds with the tag as the firmware version and creates a GitHub
-prerelease (never marked latest) with the five files. To try the release path
-without publishing, run the workflow manually with `dry_run` checked and
-download the artifact.
-
-## Weekly upstream check
-
-`.github/workflows/upstream-check.yml` runs every Monday (05:17 UTC) and on
-demand.
-
-- The fork's `main` and `dev` branches are fast-forwarded to upstream's. If a
-  branch cannot be fast-forwarded the step fails; nothing is forced.
-- For each of upstream `main` and `dev` (independent jobs), `observer-coc` is
-  merged with that branch in the runner. If it merges cleanly, the unit tests,
-  the CoC tests and the firmware build (including the framework patch) run on
-  the result.
-- **`dev` is check-only**: nothing is ever pushed for it.
-- **`main` is merged automatically when safe.** If the merge is clean and the
-  tests and build all pass, a separate `publish` job (the only job with
-  `contents: write` besides the fork sync) pushes that exact merge commit to
-  `observer-coc` with a plain fast-forward push, never forced. The commit is
-  authored and committed as the repository owner, with the message
-  `Merge upstream main into observer-coc`. If `observer-coc` moved since the
-  check started, nothing is pushed and the job fails; re-run it. If upstream
-  `main` is already contained in `observer-coc`, nothing happens.
-- If the merge changes files under `.github/workflows/`, it is not pushed: the
-  workflow token is not allowed to modify workflow files. The job fails with a
-  "blocked by workflow-file change" line and the merge must be done manually.
-- Pushes made with the workflow token do not start other workflows, so the
-  normal push build does not run for the automatic merge. That is acceptable
-  because the check job already ran the tests and the build on the exact merged
-  tree.
-- The job summary says what happened: merged and pushed (old and new commit,
-  number of upstream commits), already up to date, blocked, or failed and why.
-  A conflict, a test or build failure, or a blocked merge fails the job, so
-  GitHub sends a notification.
-
-Scheduled workflows only run from the default branch, so the fork's default
-branch is `observer-coc`. To act on a conflict, merge or rebase locally and
-push to `observer-coc` yourself.
-
+Only a release build reports a release version. `ver` prints
+`<version> (Build: <date>)`: when `tools/observer/build_release.sh` is given a
+name, the firmware reports exactly that name and the date of the commit
+(`v1.19.0-coc.2 (Build: 21 Nov 2026)`); any other build (a local `pio run`)
+reports `v1.19.0-coc-dev`. The release script fails if the firmware does not
+contain the name, or the commit date, as a complete string.

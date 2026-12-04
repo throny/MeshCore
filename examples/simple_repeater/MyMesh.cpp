@@ -1476,13 +1476,12 @@ bool MyMesh::handleObserverCommand(char* command, char* reply) {
 
 bool MyMesh::handleUsbObserverCommand(char* command, char* reply) {
   if (strcmp(command, "observer status") == 0) {
-    sprintf(reply, "enabled=%u enrolled=%u evicted=%lu/%lu truncated=%lu/%lu failed=%lu",
+    sprintf(reply, "enabled=%u enrolled=%u evicted=%lu/%lu truncated=%lu/%lu",
             observerEnabled(), observerHasPeer(),
             static_cast<unsigned long>(observer::transport.evictedRecords()),
             static_cast<unsigned long>(observer::transport.evictedBytes()),
             static_cast<unsigned long>(observer::transport.truncatedRecords()),
-            static_cast<unsigned long>(observer::transport.truncatedBytes()),
-            static_cast<unsigned long>(observer::transport.failedNotifications()));
+            static_cast<unsigned long>(observer::transport.truncatedBytes()));
     return true;
   }
   if (strcmp(command, "observer enable") == 0) {
