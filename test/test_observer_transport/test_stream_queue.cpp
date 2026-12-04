@@ -18,16 +18,11 @@ void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
   try { return ::operator new(size); } catch (...) { return nullptr; }
 }
 
-#include "observer/ObserverStreamQueue.h"
 #include "observer/ObserverCommand.h"
+#include "observer/coc/Protocol.h"
 #include "observer/ObserverLineBuffer.h"
 #include "observer/ObserverRecordQueue.h"
-#include "observer/ObserverProtocol.h"
 #include "observer/ObserverPolicy.h"
-#include "observer/ObserverPreference.h"
-#include "observer/ObserverAckIngress.h"
-#include "observer/ObserverDelivery.h"
-#include "observer/ObserverCommandIngress.h"
 #include "observer/ObserverStatsSnapshot.h"
 #include "observer/ObserverConnectionAdmission.h"
 #include "observer/ObserverCallbackState.h"
@@ -154,35 +149,17 @@ struct FakeSerial {
   size_t write(const uint8_t* data, size_t size) { output.append(reinterpret_cast<const char*>(data), size); return size; }
 } Serial;
 struct BLEUuid { explicit BLEUuid(const uint8_t*) {} };
-inline int fake_gatt_status = 0, fake_gatt_calls = 0, fake_notifications = 0;
-inline bool fake_notification_ok = true;
-inline std::vector<std::vector<uint8_t>> fake_notification_attempts;
-inline std::vector<std::vector<uint8_t>> fake_accepted_notifications;
-inline int fake_log_max_len = 0;
-inline std::vector<int> fake_max_lengths;
+inline int fake_gatt_status = 0, fake_gatt_calls = 0;
 struct BLECharacteristic;
-using FakeWriteCallback = void (*)(uint16_t, BLECharacteristic*, uint8_t*, uint16_t);
-inline std::vector<FakeWriteCallback> fake_writes;
-inline void (*fake_read)(uint16_t, BLECharacteristic*, ble_gatts_evt_read_t*) = nullptr;
-inline int fake_reads = 0;
 struct BLEService {
   explicit BLEService(BLEUuid) {}
   int begin() { ++fake_gatt_calls; return fake_gatt_status; }
 };
 struct BLECharacteristic {
   explicit BLECharacteristic(BLEUuid) {}
-  void setProperties(int) {} void setPermission(int, int) {} void setMaxLen(int length) { fake_log_max_len = length; fake_max_lengths.push_back(length); }
-  void setWriteCallback(FakeWriteCallback cb) { fake_writes.push_back(cb); }
-  void setReadAuthorizeCallback(decltype(fake_read) cb) { fake_read = cb; }
+  void setProperties(int) {} void setPermission(int, int) {} void setMaxLen(int) {}
+  void setReadAuthorizeCallback(void (*)(uint16_t, BLECharacteristic*, ble_gatts_evt_read_t*)) {}
   int begin() { ++fake_gatt_calls; return fake_gatt_status; }
-  bool notifyEnabled(uint16_t) { return true; }
-  bool notify(uint16_t, const uint8_t* bytes, size_t length) {
-    ++fake_notifications;
-    fake_notification_attempts.emplace_back(bytes, bytes + length);
-    if (!fake_notification_ok) return false;
-    fake_accepted_notifications.emplace_back(bytes, bytes + length);
-    return true;
-  }
 };
 struct BLEConnection {
   bool live = false, bond = false, secure = false;
@@ -244,7 +221,45 @@ inline int sd_rand_application_vector_get(uint8_t* bytes, size_t size) {
   memcpy(bytes, &Bluefruit.random, size); return NRF_SUCCESS;
 }
 inline void bond_remove_key(int, ble_gap_addr_t*) {}
-inline void sd_ble_gatts_rw_authorize_reply(uint16_t, ble_gatts_rw_authorize_reply_params_t*) { ++fake_reads; }
+inline void sd_ble_gatts_rw_authorize_reply(uint16_t, ble_gatts_rw_authorize_reply_params_t*) {}
+
+// The CoC server, its Nordic port and the shared Bluefruit runtime are tested by
+// test/test_observer_coc against the real S140 headers. Here they are stand-ins so the
+// transport lifecycle (enable, entropy, enrollment, queue ownership) runs on the host.
+#define SENSECAP_OBSERVER_COC_CHANNELS 2
+struct ble_evt_t {};
+using TimerHandle_t = void*;
+struct SoftwareTimer {
+  void begin(uint32_t, void (*)(TimerHandle_t), void*, bool) { handle = this; }
+  void setPeriod(uint32_t) {} void start() {} void stop() {}
+  TimerHandle_t getHandle() { return handle; }
+  TimerHandle_t handle = nullptr;
+};
+inline int fake_coc_closes = 0, fake_coc_services = 0;
+inline bool fake_coc_service_had_queue = false;
+namespace observer {
+namespace coc {
+struct NordicPort {
+  NordicPort(bool (*)(uint16_t), size_t (*)(char*, size_t), void (*)(), void (*)(uint32_t, bool)) {}
+};
+struct Server {
+  static constexpr uint16_t kDataPsm = 0x80;
+  static constexpr uint16_t kControlPsm = 0x81;
+  Server(NordicPort&, uint8_t) {}
+  void event(const ble_evt_t&) {}
+  bool takeCommand(char*, size_t) { return false; }
+  bool reply(const uint8_t*, size_t, uint32_t) { return true; }
+  void close() { ++fake_coc_closes; }
+  template <typename Queue>
+  void service(Queue* queue, uint64_t, uint32_t) { ++fake_coc_services; fake_coc_service_had_queue = queue != nullptr; }
+};
+}  // namespace coc
+namespace coc_runtime {
+using EventCallback = void (*)(ble_evt_t*);
+inline void setObserverCallback(EventCallback) {}
+inline bool beginBluefruitOnce() { return Bluefruit.begin(1, 0); }
+}  // namespace coc_runtime
+}  // namespace observer
 #include "observer/ObserverTransport.cpp"
 inline unsigned fake_ota_resets = 0;
 inline void enterOTADfu() { ++fake_ota_resets; }
@@ -294,11 +309,11 @@ struct TransportTestAccess {
   static size_t queueSize(Transport& t) { return t.log_queue_ ? t.log_queue_->size() : 0; }
   static uint16_t headTotal(Transport& t) {
     RecordFragment fragment{};
-    return (t.log_queue_ && t.log_queue_->peek(fragment, kMaximumRecordBytes)) ? fragment.total_length : 0;
+    return (t.log_queue_ && t.log_queue_->peek(fragment, observer::coc::kRecordBytes)) ? fragment.total_length : 0;
   }
   static bool acknowledgeHead(Transport& t) {
     RecordFragment fragment{};
-    return t.log_queue_ && t.log_queue_->peek(fragment, kMaximumRecordBytes) &&
+    return t.log_queue_ && t.log_queue_->peek(fragment, observer::coc::kRecordBytes) &&
            t.log_queue_->acknowledge(fragment.boot_nonce, fragment.sequence);
   }
 };
@@ -314,15 +329,12 @@ class ObserverProductionLifecycle : public ::testing::Test {
   void SetUp() override {
     Bluefruit = FakeBluefruit{}; Serial = FakeSerial{}; g_mock_millis = 0;
     fake_blue_led = LED_STATE_ON;
-    fake_gatt_calls = fake_gatt_status = fake_notifications = 0; saved_enabled = false;
-    fake_notification_ok = true;
-    fake_notification_attempts.clear(); fake_accepted_notifications.clear(); fake_max_lengths.clear();
-    fake_writes.clear(); fake_read = nullptr; fake_reads = 0;
+    fake_gatt_calls = fake_gatt_status = 0; saved_enabled = false;
+    fake_coc_closes = fake_coc_services = 0; fake_coc_service_had_queue = false;
     fake_fail_nothrow_after = -1; fake_nothrow_allocations = 0;
     t.setPreferenceCallbacks(saveEnabled, savePeer);
   }
   void TearDown() override {
-    fake_notification_ok = true;
     observer::TransportTestAccess::dispose(t);
   }
   void ready(bool pinned = false) {
@@ -352,127 +364,6 @@ class ObserverProductionLifecycle : public ::testing::Test {
     t.service();
   }
 };
-TEST_F(ObserverProductionLifecycle, NotificationsUseNegotiatedMtuBudgetAndCompleteHeaders) {
-  ready(true); connect();
-  ASSERT_EQ(fake_max_lengths.front(), 244);
-  const uint16_t mtus[] = {23, 24, 64, 247, 517};
-  const size_t budgets[] = {20, 21, 61, 244, 244};
-  const std::string line(254, 'x');
-  const std::string complete_line = line + '\n';
-  uint32_t expected_sequence = 1;
-  uint16_t expected_offset = 0;
-  for (size_t i = 0; i < 5; ++i) {
-    Bluefruit.connection.mtu = mtus[i];
-    t.writeLog(reinterpret_cast<const uint8_t*>(complete_line.data()), complete_line.size());
-    const size_t before = fake_notification_attempts.size();
-    g_mock_millis += 1000;
-    t.service();
-    ASSERT_GT(fake_notification_attempts.size(), before);
-    const auto& frame = fake_notification_attempts.back();
-    EXPECT_LE(frame.size(), budgets[i]);
-    if (budgets[i] > 20) EXPECT_GT(frame.size(), 20U);
-    if (budgets[i] == 21 || budgets[i] == 61) EXPECT_EQ(frame.size(), budgets[i]);
-    ASSERT_GE(frame.size(), observer::kFrameHeaderBytes + 1);
-    // Decode the wire header independently of the production decoder/encoder.
-    uint64_t nonce = 0;
-    for (unsigned byte = 0; byte < 8; ++byte)
-      nonce |= static_cast<uint64_t>(frame[byte]) << (byte * 8);
-    uint32_t sequence = 0;
-    for (unsigned byte = 0; byte < 4; ++byte)
-      sequence |= static_cast<uint32_t>(frame[8 + byte]) << (byte * 8);
-    const uint16_t total = static_cast<uint16_t>(frame[12] | (uint16_t(frame[13]) << 8));
-    const uint16_t offset = static_cast<uint16_t>(frame[14] | (uint16_t(frame[15]) << 8));
-    const size_t payload = frame.size() - observer::kFrameHeaderBytes;
-    EXPECT_EQ(nonce, 42U);
-    EXPECT_EQ(sequence, expected_sequence);
-    EXPECT_EQ(total, complete_line.size());
-    EXPECT_EQ(offset, expected_offset);
-    EXPECT_GT(payload, 0U);
-    EXPECT_LE(payload, static_cast<size_t>(total - offset));
-    if (payload <= total - offset) {
-      expected_offset = static_cast<uint16_t>(offset + payload);
-      if (expected_offset == total) expected_offset = 0;
-    }
-    g_mock_millis += 10;
-  }
-}
-
-TEST_F(ObserverProductionLifecycle, MissingAndInvalidMtuDoNotNotifyOrConsume) {
-  ready(true); connect();
-  const uint8_t line[] = "invalid-mtu-guard\n";
-  t.writeLog(line, sizeof(line)-1);
-  observer::TransportTestAccess::setHandle(t, 2);
-  g_mock_millis += 1000; t.service();
-  EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-  EXPECT_TRUE(fake_notification_attempts.empty());
-  observer::TransportTestAccess::setHandle(t, 1);
-  for (uint16_t mtu : {uint16_t{0}, uint16_t{22}}) {
-    Bluefruit.connection.mtu = mtu;
-    g_mock_millis += 1000; t.service();
-    EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-    EXPECT_TRUE(fake_notification_attempts.empty());
-  }
-  Bluefruit.connection.mtu = 23;
-  g_mock_millis += 1000; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 1U);
-  EXPECT_EQ(fake_notification_attempts.back().size(), 20U);
-}
-
-TEST_F(ObserverProductionLifecycle, ReconnectFromLargeMtuUsesNewDefaultMtu) {
-  ready(true); connect();
-  Bluefruit.connection.mtu = 247;
-  const uint8_t first[] = "first-record\n";
-  t.writeLog(first, sizeof(first)-1); g_mock_millis += 1000; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 1U);
-  EXPECT_GT(fake_notification_attempts.back().size(), 20U);
-  disconnect(); connect();
-  const uint8_t second[] = "second-record\n";
-  t.writeLog(second, sizeof(second)-1); g_mock_millis += 1000; t.service();
-  ASSERT_GE(fake_notification_attempts.size(), 2U);
-  EXPECT_LE(fake_notification_attempts.back().size(), 20U);
-}
-
-TEST_F(ObserverProductionLifecycle, FailedLargeMtuNotifyRetriesSameUnsentFragment) {
-  ready(true); connect(); Bluefruit.connection.mtu = 247;
-  const std::string line(254, 'x'); const std::string complete = line + '\n';
-  t.writeLog(reinterpret_cast<const uint8_t*>(complete.data()), complete.size());
-  g_mock_millis += 1000; t.service();
-  ASSERT_EQ(fake_accepted_notifications.size(), 1U);
-  const auto accepted = fake_accepted_notifications.back();
-  ASSERT_EQ(accepted.size(), 244U);
-  fake_notification_ok = false; g_mock_millis += 10; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 2U);
-  const auto rejected = fake_notification_attempts.back();
-  EXPECT_NE(rejected, accepted);
-  fake_notification_ok = true; g_mock_millis += 10; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 3U);
-  EXPECT_EQ(fake_notification_attempts.back(), rejected);
-  EXPECT_EQ(fake_accepted_notifications.size(), 2U);
-  EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-}
-
-TEST_F(ObserverProductionLifecycle, Mtu247SendsFull244ByteNotification) {
-  ready(true); connect(); Bluefruit.connection.mtu = 247;
-  const std::string line(254, 'x'); const std::string complete = line + '\n';
-  t.writeLog(reinterpret_cast<const uint8_t*>(complete.data()), complete.size());
-  g_mock_millis += 1000; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 1U);
-  ASSERT_EQ(fake_notification_attempts.back().size(), 244U);
-  EXPECT_EQ(fake_notification_attempts.back()[12] | (uint16_t(fake_notification_attempts.back()[13]) << 8), 255U);
-  EXPECT_EQ(fake_notification_attempts.back()[14] | (uint16_t(fake_notification_attempts.back()[15]) << 8), 0U);
-}
-
-TEST_F(ObserverProductionLifecycle, Mtu517SendsFull244ByteNotification) {
-  ready(true); connect(); Bluefruit.connection.mtu = 517;
-  const std::string line(254, 'x'); const std::string complete = line + '\n';
-  t.writeLog(reinterpret_cast<const uint8_t*>(complete.data()), complete.size());
-  g_mock_millis += 1000; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 1U);
-  ASSERT_EQ(fake_notification_attempts.back().size(), 244U);
-  EXPECT_EQ(fake_notification_attempts.back()[12] | (uint16_t(fake_notification_attempts.back()[13]) << 8), 255U);
-  EXPECT_EQ(fake_notification_attempts.back()[14] | (uint16_t(fake_notification_attempts.back()[15]) << 8), 0U);
-}
-
 TEST_F(ObserverProductionLifecycle, DefaultOffNeverStartsCoreOrAllocates) {
   EXPECT_FALSE(t.begin("off", false)); t.service(); EXPECT_TRUE(t.enable(false)); t.service();
   EXPECT_EQ(Bluefruit.begins, 0); EXPECT_EQ(Bluefruit.entropy_calls, 0);
@@ -498,7 +389,7 @@ TEST_F(ObserverProductionLifecycle, CoreBeforeEntropyAndDelayedReadinessDoesNotU
   EXPECT_FALSE(observer::TransportTestAccess::allocated(t));
   EXPECT_FALSE(Bluefruit.Advertising.running);
   const uint8_t line[] = "RAW pending\n"; t.writeLog(line, sizeof(line)-1);
-  EXPECT_EQ(observer::TransportTestAccess::nonce(t), 0U); EXPECT_EQ(fake_notifications, 0);
+  EXPECT_EQ(observer::TransportTestAccess::nonce(t), 0U);
   Bluefruit.entropy = true; g_mock_millis += 100; t.service();
   EXPECT_TRUE(observer::TransportTestAccess::allocated(t));
   EXPECT_EQ(observer::TransportTestAccess::nonce(t), 42U);
@@ -551,79 +442,7 @@ TEST_F(ObserverProductionLifecycle, SecureDisconnectRestartsAndRetainsBacklog) {
   const uint8_t line[] = "RAW backlog\n"; t.writeLog(line, sizeof(line)-1);
   disconnect(); EXPECT_TRUE(Bluefruit.Advertising.running);
   EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-  connect(); g_mock_millis += 1000; t.service(); EXPECT_GT(fake_notifications, 0);
-}
-TEST_F(ObserverProductionLifecycle, RejectedNotifyRetriesUnsentFragmentWithoutRewinding) {
-  ready(true); connect();
-  const uint8_t line[] = "abcdefghijk\n";
-  t.writeLog(line, sizeof(line)-1);
-  t.service(); // accepted offset zero, four payload bytes
-  ASSERT_EQ(fake_accepted_notifications.size(), 1U);
-  fake_notification_ok = false;
-  g_mock_millis += 10; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 2U);
-  EXPECT_EQ(fake_notification_attempts.back()[14], 4U);
-  fake_notification_ok = true;
-  g_mock_millis += 9; t.service();
-  EXPECT_EQ(fake_notification_attempts.size(), 2U); // pacing still applies
-  g_mock_millis += 1; t.service();
-  ASSERT_EQ(fake_notification_attempts.size(), 3U);
-  EXPECT_EQ(fake_notification_attempts[1], fake_notification_attempts[2]);
-  EXPECT_EQ(t.failedNotifications(), 1U);
-  EXPECT_TRUE(observer::TransportTestAccess::queued(t)); // notify is not ACK
-  fake_notification_ok = false;
-  g_mock_millis += 10; t.service(); // reject the final fragment too
-  EXPECT_EQ(fake_notification_attempts.back()[14], 8U);
-  fake_notification_ok = true;
-  g_mock_millis += 10; t.service();
-  ASSERT_EQ(fake_accepted_notifications.size(), 3U);
-  EXPECT_EQ(fake_accepted_notifications.back()[14], 8U);
-  EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-  uint8_t ack[] = "ack 000000000000002a 1";
-  ASSERT_EQ(fake_writes.size(), 2U);
-  fake_writes[1](1, nullptr, ack, sizeof(ack)-1); t.service();
-  EXPECT_FALSE(observer::TransportTestAccess::queued(t));
-  const size_t attempts = fake_notification_attempts.size();
-  g_mock_millis += 1000; t.service();
-  EXPECT_EQ(fake_notification_attempts.size(), attempts); // no replay after ACK
-}
-TEST_F(ObserverProductionLifecycle, LongRecordCompletesWithIntermittentNotifyRejection) {
-  ready(true); connect();
-  const std::string line = std::string(129, 'x') + '\n';
-  t.writeLog(reinterpret_cast<const uint8_t*>(line.data()), line.size());
-  for (unsigned tick = 0; tick < 49; ++tick) {
-    fake_notification_ok = tick % 3 != 2;
-    t.service(); g_mock_millis += 10;
-  }
-  ASSERT_EQ(fake_accepted_notifications.size(), 33U);
-  std::string received;
-  for (const auto& frame : fake_accepted_notifications) {
-    ASSERT_GE(frame.size(), 17U);
-    EXPECT_LE(frame.size(), 20U);
-    EXPECT_EQ(frame[8], 1U); EXPECT_EQ(frame[12], 130U);
-    ASSERT_EQ(frame[14] | (frame[15] << 8), received.size());
-    received.append(reinterpret_cast<const char*>(frame.data() + 16), frame.size() - 16);
-  }
-  EXPECT_EQ(received, line);
-  EXPECT_EQ(t.failedNotifications(), 16U);
-  EXPECT_TRUE(observer::TransportTestAccess::queued(t));
-  fake_notification_ok = true;
-  const size_t attempts = fake_notification_attempts.size();
-  g_mock_millis += 989; t.service();
-  EXPECT_EQ(fake_notification_attempts.size(), attempts);
-  g_mock_millis += 1; t.service(); // full record ACK timeout still rewinds
-  ASSERT_EQ(fake_notification_attempts.size(), attempts + 1);
-  EXPECT_EQ(fake_notification_attempts.back()[14], 0U);
-}
-TEST_F(ObserverProductionLifecycle, DisconnectAfterPartialDeliveryStillReplaysWholeRecord) {
-  ready(true); connect();
-  const uint8_t line[] = "abcdefghijk\n";
-  t.writeLog(line, sizeof(line)-1); t.service();
-  g_mock_millis += 10; t.service();
-  ASSERT_EQ(fake_accepted_notifications.back()[14], 4U);
-  disconnect(); connect();
-  ASSERT_EQ(fake_accepted_notifications.size(), 3U);
-  EXPECT_EQ(fake_accepted_notifications.back()[14], 0U);
+  connect(); t.service(); EXPECT_TRUE(observer::TransportTestAccess::queued(t));
 }
 TEST_F(ObserverProductionLifecycle, EnrollmentPinsThenDisconnectRestartsWithoutUnbondedData) {
   ready(); ASSERT_TRUE(t.beginEnrollment()); connect(false);
@@ -638,14 +457,19 @@ TEST_F(ObserverProductionLifecycle, EnrollmentPinsThenDisconnectRestartsWithoutU
   EXPECT_FALSE(Bluefruit.Security.passkey(1, pin, false));
   disconnect(); EXPECT_TRUE(Bluefruit.Advertising.running);
   const uint8_t line[] = "RAW backlog\n"; t.writeLog(line, sizeof(line)-1);
-  connect(false); g_mock_millis += 1000; t.service(); EXPECT_EQ(fake_notifications, 0);
-  uint8_t key_command[] = "get prv.key";
-  ASSERT_EQ(fake_writes.size(), 2U);
-  fake_writes[0](1, nullptr, key_command, sizeof(key_command)-1);
-  char command[96]; EXPECT_FALSE(t.takeCommand(command, sizeof(command)));
-  ble_gatts_evt_read_t request{}; ASSERT_NE(fake_read, nullptr);
-  fake_read(1, nullptr, &request); EXPECT_EQ(fake_reads, 0);
-  disconnect(); connect(); g_mock_millis += 1000; t.service(); EXPECT_GT(fake_notifications, 0);
+  connect(false); g_mock_millis += 1000; t.service();
+  EXPECT_TRUE(observer::TransportTestAccess::queued(t));
+}
+TEST_F(ObserverProductionLifecycle, CoCServerGetsTheQueueAndIsClosedWhileEnrolling) {
+  ready(true);
+  const int services = fake_coc_services;
+  t.service();
+  EXPECT_GT(fake_coc_services, services);
+  EXPECT_TRUE(fake_coc_service_had_queue);
+  EXPECT_EQ(fake_coc_closes, 0);
+  ASSERT_TRUE(t.beginEnrollment());
+  t.service();
+  EXPECT_GT(fake_coc_closes, 0);
 }
 TEST_F(ObserverProductionLifecycle, DisablePendingDisconnectNeverRestarts) {
   ready(true); connect(); ASSERT_TRUE(t.enable(false));
@@ -686,84 +510,9 @@ TEST_F(ObserverProductionLifecycle, EnrollmentExpiresAndUsbLossSuppressesPasskey
 
 namespace {
 
-TEST(ObserverStreamQueue, PreservesOrderedBytesAcrossEnqueueAndDequeue) {
-  observer::StreamQueue<16> queue(true);
-  const uint8_t first[] = {'R', 'A', 'W', '\r', '\n'};
-  const uint8_t second[] = {'R', 'X', '\n'};
-
-  EXPECT_EQ(queue.enqueue(first, sizeof(first)), sizeof(first));
-  EXPECT_EQ(queue.enqueue(second, sizeof(second)), sizeof(second));
-
-  std::array<uint8_t, 8> output{};
-  EXPECT_EQ(queue.dequeue(output.data(), output.size()), output.size());
-  EXPECT_EQ(std::vector<uint8_t>(output.begin(), output.end()),
-            (std::vector<uint8_t>{'R', 'A', 'W', '\r', '\n', 'R', 'X', '\n'}));
-}
-
-TEST(ObserverStreamQueue, CountsOverflowWithoutPartiallyAppendingARecord) {
-  observer::StreamQueue<4> queue(true);
-  const uint8_t kept[] = {1, 2, 3};
-  const uint8_t dropped[] = {4, 5};
-
-  EXPECT_EQ(queue.enqueue(kept, sizeof(kept)), sizeof(kept));
-  EXPECT_EQ(queue.enqueue(dropped, sizeof(dropped)), 0U);
-  EXPECT_EQ(queue.droppedRecords(), 1U);
-  EXPECT_EQ(queue.droppedBytes(), sizeof(dropped));
-
-  std::array<uint8_t, 4> output{};
-  EXPECT_EQ(queue.dequeue(output.data(), output.size()), sizeof(kept));
-  EXPECT_EQ(std::vector<uint8_t>(output.begin(), output.begin() + sizeof(kept)),
-            (std::vector<uint8_t>{1, 2, 3}));
-}
-
-TEST(ObserverStreamQueue, WrapsWithoutReorderingBytes) {
-  observer::StreamQueue<5> queue(true);
-  const uint8_t first[] = {1, 2, 3, 4};
-  const uint8_t second[] = {5, 6, 7};
-  std::array<uint8_t, 2> first_output{};
-
-  ASSERT_EQ(queue.enqueue(first, sizeof(first)), sizeof(first));
-  ASSERT_EQ(queue.dequeue(first_output.data(), first_output.size()), first_output.size());
-  ASSERT_EQ(queue.enqueue(second, sizeof(second)), sizeof(second));
-
-  std::array<uint8_t, 5> output{};
-  EXPECT_EQ(queue.dequeue(output.data(), output.size()), 5U);
-  EXPECT_EQ(std::vector<uint8_t>(output.begin(), output.end()),
-            (std::vector<uint8_t>{3, 4, 5, 6, 7}));
-}
-
-TEST(ObserverStreamQueue, ObserverOffDoesNotRetainOrCountBytes) {
-  observer::StreamQueue<8> queue(false);
-  const uint8_t bytes[] = {'R', 'A', 'W', '\r', '\n'};
-
-  EXPECT_EQ(queue.enqueue(bytes, sizeof(bytes)), sizeof(bytes));
-  EXPECT_TRUE(queue.empty());
-  EXPECT_EQ(queue.droppedRecords(), 0U);
-  EXPECT_EQ(queue.droppedBytes(), 0U);
-}
-
-TEST(ObserverStreamQueue, PreservesClassicRawThenRxThenTxBytesWithoutSynthesizingTxRaw) {
-  observer::StreamQueue<128> queue(true);
-  const uint8_t raw[] = "12:00:00 - 1/1/2026 U RAW: AABB\r\n";
-  const uint8_t rx[] = "12:00:00 - 1/1/2026 U: RX, len=2\r\n";
-  const uint8_t tx[] = "12:00:00 - 1/1/2026 U: TX, len=2\r\n";
-  std::vector<uint8_t> expected;
-  expected.insert(expected.end(), raw, raw + sizeof(raw) - 1);
-  expected.insert(expected.end(), rx, rx + sizeof(rx) - 1);
-  expected.insert(expected.end(), tx, tx + sizeof(tx) - 1);
-
-  ASSERT_EQ(queue.enqueue(raw, sizeof(raw) - 1), sizeof(raw) - 1);
-  ASSERT_EQ(queue.enqueue(rx, sizeof(rx) - 1), sizeof(rx) - 1);
-  ASSERT_EQ(queue.enqueue(tx, sizeof(tx) - 1), sizeof(tx) - 1);
-
-  std::vector<uint8_t> output(expected.size());
-  EXPECT_EQ(queue.dequeue(output.data(), output.size()), expected.size());
-  EXPECT_EQ(output, expected);
-}
-
-TEST(ObserverLineBuffer, CommitsClassicLogOnlyWhenNewlineCompletesTheLine) {
-  observer::StreamQueue<64> queue(true);
-  observer::LineBuffer<64, 64> mirror(queue);
+TEST(ObserverLineBuffer, CommitsLogRecordOnlyWhenNewlineCompletesTheLine) {
+  observer::RecordQueue<64, 4> queue(true, 7);
+  observer::LineBuffer<64, 64, decltype(queue)> mirror(queue);
   const uint8_t raw_prefix[] = "RAW: AABB";
   const uint8_t raw_suffix[] = "\r\n";
 
@@ -771,21 +520,10 @@ TEST(ObserverLineBuffer, CommitsClassicLogOnlyWhenNewlineCompletesTheLine) {
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(mirror.write(raw_suffix, sizeof(raw_suffix) - 1), sizeof(raw_suffix) - 1);
 
-  std::array<uint8_t, 11> output{};
-  EXPECT_EQ(queue.dequeue(output.data(), output.size()), output.size());
-  EXPECT_EQ(std::vector<uint8_t>(output.begin(), output.end()),
-            (std::vector<uint8_t>{'R', 'A', 'W', ':', ' ', 'A', 'A', 'B', 'B', '\r', '\n'}));
-}
-
-TEST(ObserverLineBuffer, DropsWholeLineWhenQueueCannotFitCompletedClassicLog) {
-  observer::StreamQueue<8> queue(true);
-  observer::LineBuffer<32, 8> mirror(queue);
-  const uint8_t line[] = "RAW: AABB\r\n";
-
-  EXPECT_EQ(mirror.write(line, sizeof(line) - 1), sizeof(line) - 1);
-  EXPECT_TRUE(queue.empty());
-  EXPECT_EQ(queue.droppedRecords(), 1U);
-  EXPECT_EQ(queue.droppedBytes(), sizeof(line) - 1);
+  observer::RecordFragment head{};
+  ASSERT_TRUE(queue.peek(head, 64));
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(head.bytes), head.length), "RAW: AABB\r\n");
+  EXPECT_EQ(head.sequence, 1U);
 }
 
 TEST(ObserverCommand, AcceptsOnlyCanonicalUint32TimeAndFixedReadAllowlist) {
@@ -1039,58 +777,6 @@ TEST(ObserverRecordQueue, RetainsDisconnectedRecordsUntilRebootButStartsNewQueue
   EXPECT_EQ(after_reboot.droppedBytes(), 0U);
 }
 
-TEST(ObserverProtocol, EncodesSixteenByteLittleEndianFrameWithFourByteMtu20Payload) {
-  const uint8_t record[] = {'R', 'A', 'W', '\r', '\n'};
-  uint8_t frame[20]{};
-  const auto encoded = observer::encodeFrame(0x0123456789abcdefULL, 0x78563412U,
-                                             sizeof(record), 0, record, 4, frame,
-                                             sizeof(frame));
-  ASSERT_EQ(encoded, 20U);
-  EXPECT_EQ(std::vector<uint8_t>(frame, frame + 20),
-            (std::vector<uint8_t>{0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
-                                  0x12, 0x34, 0x56, 0x78, 5, 0, 0, 0,
-                                  'R', 'A', 'W', '\r'}));
-}
-
-TEST(ObserverProtocol, FormatsCanonicalAckAndRejectsMalformedOrStaleAck) {
-  char ack[96]{};
-  observer::formatAck(0x0123456789abcdefULL, 1234567890U, ack, sizeof(ack));
-  EXPECT_STREQ(ack, "ack 0123456789abcdef 1234567890");
-  observer::Ack parsed{};
-  EXPECT_TRUE(observer::parseAck(ack, strlen(ack), parsed));
-  EXPECT_EQ(parsed.boot_nonce, 0x0123456789abcdefULL);
-  EXPECT_EQ(parsed.sequence, 1234567890U);
-  EXPECT_TRUE(observer::parseAck("ack 0000000000000000 1", strlen("ack 0000000000000000 1"), parsed));
-  observer::RecordQueue<32, 2> zero_nonce_queue(true, 0);
-  const uint8_t zero_record[] = "x\n";
-  ASSERT_TRUE(zero_nonce_queue.enqueue(zero_record, sizeof(zero_record) - 1));
-  EXPECT_TRUE(zero_nonce_queue.acknowledge(parsed.boot_nonce, parsed.sequence));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789ABCDEf 1", 22, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 01", 24, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef +1", 24, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 1\r", 23, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 1 ", 23, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 4294967296", 31, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 1", 96, parsed));
-  EXPECT_FALSE(observer::parseAck("ack 0123456789abcdef 1", strlen("ack 0123456789abcdef 1") + 1, parsed));
-  EXPECT_TRUE(observer::parseAck("ack 0123456789abcdef 4294967295", strlen("ack 0123456789abcdef 4294967295"), parsed));
-  EXPECT_EQ(parsed.sequence, UINT32_MAX);
-}
-
-TEST(ObserverProtocol, FragmentFramesRemainOrderedAndSequenceIdentifiesEveryFragment) {
-  const uint8_t record[] = "ABCDEFGH";
-  uint8_t first[20]{};
-  uint8_t second[20]{};
-  ASSERT_EQ(observer::encodeFrame(7, 1, 8, 0, record, 4, first, sizeof(first)), 20U);
-  ASSERT_EQ(observer::encodeFrame(7, 1, 8, 4, record + 4, 4, second, sizeof(second)), 20U);
-  EXPECT_EQ(first[8], second[8]);
-  EXPECT_EQ(first[12], second[12]);
-  EXPECT_EQ(first[14], 0);
-  EXPECT_EQ(second[14], 4);
-  EXPECT_EQ(std::vector<uint8_t>(first + 16, first + 20), (std::vector<uint8_t>{'A','B','C','D'}));
-  EXPECT_EQ(std::vector<uint8_t>(second + 16, second + 20), (std::vector<uint8_t>{'E','F','G','H'}));
-}
-
 TEST(ObserverRecordQueue, AckRequiresExactQueueHeadIdentityAndDuplicateCannotEvictNext) {
   observer::RecordQueue<32, 4> queue(true, 0x0123456789abcdefULL);
   const uint8_t first[] = "RAW\n";
@@ -1183,19 +869,13 @@ TEST(ObserverTransportCallbacks, PendingAdmissionAlsoBlocksDisableTimeQueueRelea
   EXPECT_TRUE(events.safeToReleaseQueue(false, 0xFFFF, false));
 }
 
-TEST(ObserverTransportCallbacks, DisconnectHandoffLetsLoopRestartDelivery) {
+TEST(ObserverTransportCallbacks, DisconnectHandoffDeliversTheHandleToTheLoop) {
   observer::CallbackEvents events;
-  observer::DeliverySchedule schedule(1000, 10);
-  schedule.attempted(10);
-  schedule.fragmentSent(true);
   ASSERT_TRUE(events.postDisconnect(62));
 
   uint16_t disconnected_handle = 0;
   ASSERT_TRUE(events.takeDisconnect(disconnected_handle));
-  schedule.disconnected();
   EXPECT_EQ(disconnected_handle, 62);
-  EXPECT_TRUE(schedule.maySend(11));
-  EXPECT_FALSE(schedule.restartWholeRecord());
 }
 
 TEST(ObserverTransportCallbacks, DisableWaitsForPendingConnectBeforeQueueRelease) {
@@ -1417,31 +1097,6 @@ TEST(ObserverDelivery, FailedNotifyAndDisconnectRetryWholeHeadUntilPiAck) {
   EXPECT_TRUE(queue.empty());
 }
 
-TEST(ObserverDelivery, RetryCadenceResendsWholeRecordAndResetsOnAckOrDisconnect) {
-  observer::DeliverySchedule delivery(1000);
-  EXPECT_TRUE(delivery.maySend(10));
-  delivery.attempted(10);
-  delivery.fragmentSent(false);
-  EXPECT_FALSE(delivery.maySend(19));
-  EXPECT_TRUE(delivery.maySend(20));
-  delivery.attempted(20);
-  delivery.fragmentSent(true);
-  EXPECT_FALSE(delivery.maySend(1019));
-  EXPECT_TRUE(delivery.maySend(1020));
-  EXPECT_TRUE(delivery.restartWholeRecord());
-  delivery.attempted(1020);
-  delivery.fragmentFailed();
-  EXPECT_FALSE(delivery.maySend(1029));
-  EXPECT_TRUE(delivery.maySend(1030));
-  delivery.disconnected();
-  EXPECT_TRUE(delivery.maySend(1030));
-  delivery.attempted(1030);
-  delivery.fragmentSent(true);
-  delivery.acknowledged();
-  EXPECT_FALSE(delivery.restartWholeRecord());
-  EXPECT_TRUE(delivery.maySend(1031));
-}
-
 TEST(ObserverPolicy, PreferenceAndEnrollmentFailClosedAndPinOneBondIdentity) {
   observer::Policy policy;
   EXPECT_FALSE(policy.enabled());
@@ -1474,35 +1129,7 @@ TEST(ObserverPolicy, PreferenceAndEnrollmentFailClosedAndPinOneBondIdentity) {
   EXPECT_TRUE(after_reboot.authorizes(true, replacement, 40002));
 }
 
-TEST(ObserverDelivery, RepeatedAckIngressDoesNotReplaceHostCommandSlot) {
-  observer::CommandIngress commands;
-  observer::AckIngress acknowledgements;
-  EXPECT_TRUE(commands.submitCommand("get name", strlen("get name")));
-  const char* first_ack = "ack 000000000000002a 1";
-  const char* second_ack = "ack 000000000000002a 2";
-  EXPECT_TRUE(acknowledgements.submit(first_ack, strlen(first_ack)));
-  EXPECT_FALSE(acknowledgements.submit(second_ack, strlen(second_ack)));
-  char command[96]{};
-  ASSERT_TRUE(commands.takeCommand(command, sizeof(command)));
-  EXPECT_STREQ(command, "get name");
-  char handled_ack[96]{};
-  size_t handled_length = 0;
-  ASSERT_TRUE(acknowledgements.take(handled_ack, sizeof(handled_ack), handled_length));
-  EXPECT_EQ(std::string(handled_ack, handled_length), first_ack);
-  EXPECT_TRUE(acknowledgements.submit(second_ack, strlen(second_ack)));
-  ASSERT_TRUE(acknowledgements.take(handled_ack, sizeof(handled_ack), handled_length));
-  EXPECT_EQ(std::string(handled_ack, handled_length), second_ack);
-}
-
-TEST(ObserverDelivery, HostCommandIngressRejectsEmbeddedNulInsteadOfTruncatingCommand) {
-  observer::CommandIngress commands;
-  const char smuggled[] = {'g', 'e', 't', ' ', 'n', 'a', 'm', 'e', '\0', 'x'};
-  EXPECT_FALSE(commands.submitCommand(smuggled, sizeof(smuggled)));
-  char output[96]{};
-  EXPECT_FALSE(commands.takeCommand(output, sizeof(output)));
-}
-
-TEST(ObserverProtocol, RawEvictionCreatesSequenceGapWithoutMutatingRemainingLines) {
+TEST(ObserverRecordQueue, RawEvictionCreatesSequenceGapWithoutMutatingRemainingLines) {
   observer::RecordQueue<48, 4> queue(true, 77);
   const uint8_t raw[] = "RAW: AABB\r\n";
   const uint8_t rx[] = "RX: CCDD\r\n";
@@ -1520,79 +1147,6 @@ TEST(ObserverProtocol, RawEvictionCreatesSequenceGapWithoutMutatingRemainingLine
             (std::vector<uint8_t>(rx, rx + sizeof(rx) - 1)));
   EXPECT_EQ(queue.droppedRecords(), 1U);
   EXPECT_EQ(queue.droppedBytes(), sizeof(raw) - 1);
-}
-
-class MemoryPreferenceStore : public observer::PreferenceStore {
- public:
-  bool read(const char* key, uint8_t* output, size_t length) override {
-    for (const auto& entry : values) {
-      if (entry.key == key && entry.length == length) {
-        memcpy(output, entry.value, length);
-        return true;
-      }
-    }
-    return false;
-  }
-  bool write(const char* key, const uint8_t* value, size_t length) override {
-    remove(key);
-    Entry entry{key, {}, length};
-    memcpy(entry.value, value, length);
-    values.push_back(entry);
-    return true;
-  }
-  bool remove(const char* key) override {
-    values.erase(std::remove_if(values.begin(), values.end(), [&](const Entry& entry) {
-      return entry.key == key;
-    }), values.end());
-    return true;
-  }
- private:
-  struct Entry { std::string key; uint8_t value[7]{}; size_t length; };
-  std::vector<Entry> values;
-};
-
-TEST(ObserverPreferences, MissingAndOldDataDefaultOffAndOptInSurvivesReload) {
-  MemoryPreferenceStore store;
-  observer::Preferences preferences(store);
-  bool enabled = true;
-  bool has_peer = true;
-  observer::PeerIdentity peer{};
-  ASSERT_TRUE(preferences.load(enabled, peer, has_peer));
-  EXPECT_FALSE(enabled);
-  EXPECT_FALSE(has_peer);
-  observer::RecordQueue<16, 2> disabled_queue(false);
-  const uint8_t record[] = "RAW\r\n";
-  ASSERT_TRUE(disabled_queue.enqueue(record, sizeof(record) - 1));
-  EXPECT_TRUE(disabled_queue.empty());
-
-  const uint8_t old_version = 99;
-  ASSERT_TRUE(store.write("observer_v", &old_version, 1));
-  EXPECT_FALSE(preferences.load(enabled, peer, has_peer));
-  EXPECT_FALSE(enabled);
-
-  ASSERT_TRUE(preferences.saveEnabled(true));
-  observer::Preferences after_reboot(store);
-  ASSERT_TRUE(after_reboot.load(enabled, peer, has_peer));
-  EXPECT_TRUE(enabled);
-  EXPECT_FALSE(has_peer);
-}
-
-TEST(ObserverPreferences, PersistedPeerIdentityCanBeRevokedAndReplaced) {
-  MemoryPreferenceStore store;
-  observer::Preferences preferences(store);
-  const observer::PeerIdentity intended{1, {1, 2, 3, 4, 5, 6}};
-  ASSERT_TRUE(preferences.savePeer(true, intended));
-  observer::PeerIdentity restored{};
-  bool enabled = false;
-  bool has_peer = false;
-  ASSERT_TRUE(preferences.load(enabled, restored, has_peer));
-  EXPECT_TRUE(has_peer);
-  EXPECT_TRUE(observer::samePeer(intended, restored));
-  ASSERT_TRUE(preferences.savePeer(false, {}));
-  ASSERT_TRUE(preferences.savePeer(true, {0, {6, 5, 4, 3, 2, 1}}));
-  ASSERT_TRUE(preferences.load(enabled, restored, has_peer));
-  EXPECT_EQ(restored.type, 0);
-  EXPECT_EQ(restored.address[0], 6);
 }
 
 class ObserverPrefsStream : public Stream {
@@ -1842,24 +1396,12 @@ TEST(ObserverPolicy, EnrollmentIsRejectedByDefaultAndSecondPeerCannotReplacePinn
   EXPECT_FALSE(policy.authorizes(true, {1, {6, 5, 4, 3, 2, 1}}, 302));
 }
 
-// Coordinated 544-byte record ceiling. The live P1-Pro trace produced RAW
+// Coordinated 544-byte record ceiling. The live trace produced RAW
 // records up to 541 bytes (terminator included) and truncated 51 real lines at
-// the old 256-byte capture limit; 544 bytes is the smallest coordinated cap
-// with a 244-byte notification MTU (228-byte payloads). These tests bind the
-// production constants only: the protocol ceiling, the production queue shape,
-// the transport LineBuffer guard, and the encode limit mirrored by the host's
-// MAX_RECORD_BYTES. No test-only template capacity may fake the guard.
-
-TEST(ObserverProtocolRecordLimit, EncodeFrameAdmitsObservedMaxRecordAndRejectsOneByteOverCeiling) {
-  EXPECT_EQ(observer::kMaximumRecordBytes, 544U);
-  const uint8_t payload[] = "RAW: AABB";
-  uint8_t encoded[observer::kFrameHeaderBytes + sizeof(payload)] = {};
-  EXPECT_EQ(observer::encodeFrame(7, 1, 541, 0, payload, sizeof(payload) - 1, encoded, sizeof(encoded)),
-            observer::kFrameHeaderBytes + sizeof(payload) - 1);
-  EXPECT_EQ(observer::encodeFrame(7, 1, 544, 0, payload, sizeof(payload) - 1, encoded, sizeof(encoded)),
-            observer::kFrameHeaderBytes + sizeof(payload) - 1);
-  EXPECT_EQ(observer::encodeFrame(7, 1, 545, 0, payload, sizeof(payload) - 1, encoded, sizeof(encoded)), 0U);
-}
+// the old 256-byte capture limit; 544 bytes is the smallest cap that fits them.
+// These tests bind the production constants only: the CoC record ceiling, the
+// production queue shape and the transport LineBuffer guard. No test-only
+// template capacity may fake the guard.
 
 TEST(ObserverRecordQueue, ProductionQueueShapeHoldsObservedMaxRawAndNewCeilingRecords) {
   observer::RecordQueue<2048, 16> queue(true, 7);  // production Transport queue shape
@@ -1873,17 +1415,17 @@ TEST(ObserverRecordQueue, ProductionQueueShapeHoldsObservedMaxRawAndNewCeilingRe
   EXPECT_EQ(queue.truncatedRecords(), 0U);
   EXPECT_EQ(queue.droppedRecords(), 0U);
   observer::RecordFragment head{};
-  ASSERT_TRUE(queue.peek(head, observer::kMaximumRecordBytes));
+  ASSERT_TRUE(queue.peek(head, observer::coc::kRecordBytes));
   EXPECT_EQ(head.total_length, 541U);
   EXPECT_EQ(head.sequence, 1U);
   ASSERT_TRUE(queue.acknowledge(7, 1));
-  ASSERT_TRUE(queue.peek(head, observer::kMaximumRecordBytes));
+  ASSERT_TRUE(queue.peek(head, observer::coc::kRecordBytes));
   EXPECT_EQ(head.total_length, 544U);
 }
 
 TEST(ObserverLineBuffer, ProductionRecordLimitCommitsObservedMaxLinesAndDropsWholeOverlongLineAtFullLength) {
   observer::RecordQueue<2048, 16> queue(true, 7);  // production Transport queue shape
-  observer::LineBuffer<observer::kMaximumRecordBytes, 2048, decltype(queue)> buffer(queue);
+  observer::LineBuffer<observer::coc::kRecordBytes, 2048, decltype(queue)> buffer(queue);
   const std::string accepted_541 = std::string(540, 'a') + '\n';
   const std::string accepted_544 = std::string(543, 'b') + '\n';
   const std::string dropped_545 = std::string(544, 'c') + '\n';
@@ -1896,10 +1438,10 @@ TEST(ObserverLineBuffer, ProductionRecordLimitCommitsObservedMaxLinesAndDropsWho
   EXPECT_EQ(queue.droppedBytes(), 545U);
   EXPECT_EQ(queue.evictedRecords(), 0U);
   observer::RecordFragment head{};
-  ASSERT_TRUE(queue.peek(head, observer::kMaximumRecordBytes));
+  ASSERT_TRUE(queue.peek(head, observer::coc::kRecordBytes));
   EXPECT_EQ(head.total_length, 541U);
   ASSERT_TRUE(queue.acknowledge(7, 1));
-  ASSERT_TRUE(queue.peek(head, observer::kMaximumRecordBytes));
+  ASSERT_TRUE(queue.peek(head, observer::coc::kRecordBytes));
   EXPECT_EQ(head.total_length, 544U);
 }
 
@@ -2005,7 +1547,7 @@ TEST(ObserverNodePrefs, CommonCLIMigratesLegacyBinaryPrefsWithoutEnrollingObserv
 }
 TEST(ObserverNodePrefs, BootStartupFromReloadedEnabledPeerWaitsForEntropyThenAdvertises) {
   Bluefruit = FakeBluefruit{}; Serial = FakeSerial{}; g_mock_millis = 0;
-  fake_gatt_calls = fake_gatt_status = fake_notifications = 0;
+  fake_gatt_calls = fake_gatt_status = 0;
   saved_enabled = false;
 
   observer::ObserverNodePrefs persisted;
@@ -2041,7 +1583,7 @@ TEST(ObserverNodePrefs, BootStartupFromReloadedEnabledPeerWaitsForEntropyThenAdv
 
   ASSERT_TRUE(transport.beginFromPreferences("SenseCAP Observer"));
   EXPECT_EQ(Bluefruit.begins, 1);
-  EXPECT_EQ(fake_gatt_calls, 5);
+  EXPECT_EQ(fake_gatt_calls, 2);  // service + discovery characteristic
   transport.service();
   EXPECT_FALSE(observer::TransportTestAccess::allocated(transport));
   EXPECT_FALSE(Bluefruit.Advertising.running);
@@ -2058,7 +1600,7 @@ TEST(ObserverNodePrefs, BootStartupFromReloadedEnabledPeerWaitsForEntropyThenAdv
 TEST(ObserverNodePrefs, BootStartupDoesNotInitializeMissingUnknownOrDisabledPreferences) {
   auto expect_no_start = [](observer::ObserverNodePrefs& prefs) {
     Bluefruit = FakeBluefruit{}; Serial = FakeSerial{}; g_mock_millis = 0;
-    fake_gatt_calls = fake_gatt_status = fake_notifications = 0;
+    fake_gatt_calls = fake_gatt_status = 0;
     observer::PeerIdentity peer{};
     peer.type = prefs.observer_peer_type;
     memcpy(peer.address, prefs.observer_peer_address, sizeof(peer.address));

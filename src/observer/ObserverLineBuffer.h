@@ -5,7 +5,7 @@
 
 namespace observer {
 
-template <size_t LineCapacity, size_t QueueCapacity, typename Queue = StreamQueue<QueueCapacity>,
+template <size_t LineCapacity, size_t QueueCapacity, typename Queue,
           typename OverflowReporter = Queue>
 class LineBuffer {
  public:

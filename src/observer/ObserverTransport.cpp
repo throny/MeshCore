@@ -6,24 +6,15 @@
 #include <algorithm>
 #include <stdio.h>
 
-#include "ObserverPreference.h"
-
 #if defined(SENSECAP_OBSERVER_TRANSPORT)
 
 namespace observer {
 
 namespace {
 constexpr uint8_t kServiceUuid[] = {0x1b, 0x5f, 0x6f, 0x02, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
-constexpr uint8_t kLogUuid[] = {0x1b, 0x5f, 0x6f, 0x03, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
-constexpr uint8_t kCommandUuid[] = {0x1b, 0x5f, 0x6f, 0x04, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
-constexpr uint8_t kAckUuid[] = {0x1b, 0x5f, 0x6f, 0x05, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
-constexpr uint8_t kStatsUuid[] = {0x1b, 0x5f, 0x6f, 0x06, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
 constexpr uint8_t kCocDiscoveryUuid[] = {0x1b, 0x5f, 0x6f, 0x07, 0x6b, 0x56, 0x48, 0x5e, 0xa3, 0x50, 0x61, 0x3c, 0x4a, 0x5d, 0xc2, 0x10};
 constexpr uint16_t kCocDescriptorBytes = 8;
-#endif
 constexpr uint16_t kAdvertisingInterval = 1600;  // 1 second
-constexpr uint16_t kNotificationBytes = 244;
 }
 
 Transport* Transport::instance_ = nullptr;
@@ -31,14 +22,8 @@ Transport transport(false);
 LogMirror log_mirror;
 
 Transport::Transport(bool enabled)
-    : enabled_(enabled), policy_(enabled),
-      service_(BLEUuid(kServiceUuid)), log_characteristic_(BLEUuid(kLogUuid)),
-      command_characteristic_(BLEUuid(kCommandUuid)), ack_characteristic_(BLEUuid(kAckUuid)),
-      stats_characteristic_(BLEUuid(kStatsUuid))
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
-      , discovery_characteristic_(BLEUuid(kCocDiscoveryUuid))
-#endif
-      {}
+    : service_(BLEUuid(kServiceUuid)), discovery_characteristic_(BLEUuid(kCocDiscoveryUuid)),
+      enabled_(enabled), policy_(enabled) {}
 
 void Transport::attachPreferences(bool enabled, const PeerIdentity& peer, bool has_peer) {
   enabled_ = enabled;
@@ -58,19 +43,11 @@ bool Transport::begin(const char* name, bool enabled) {
   policy_.setEnabled(true);
   if (initialized_) return true;
   instance_ = this;
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
   coc_runtime::setObserverCallback(onCoCBLEEvent);
-#else
-  Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
-#endif
   // Suppress normal Bluetooth indication only; bootloader LEDs are independent.
   Bluefruit.autoConnLed(false);
   digitalWrite(LED_BLUE, 1 - LED_STATE_ON);
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
   if (!coc_runtime::beginBluefruitOnce()) return failInitialization();
-#else
-  if (!Bluefruit.begin(1, 0)) return failInitialization();
-#endif
   core_ready_ = true;
   Bluefruit.setTxPower(0);
   Bluefruit.setName(name);
@@ -82,33 +59,11 @@ bool Transport::begin(const char* name, bool enabled) {
   Bluefruit.Periph.setDisconnectCallback(onDisconnect);
   Bluefruit.Security.setSecuredCallback(onSecured);
   if (service_.begin() != NRF_SUCCESS) return failInitialization();
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
   discovery_characteristic_.setProperties(CHR_PROPS_READ);
   discovery_characteristic_.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
   discovery_characteristic_.setMaxLen(kCocDescriptorBytes);
   discovery_characteristic_.setReadAuthorizeCallback(onDiscovery);
   if (discovery_characteristic_.begin() != NRF_SUCCESS) return failInitialization();
-#else
-  log_characteristic_.setProperties(CHR_PROPS_NOTIFY);
-  log_characteristic_.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
-  log_characteristic_.setMaxLen(kNotificationBytes);
-  if (log_characteristic_.begin() != NRF_SUCCESS) return failInitialization();
-  command_characteristic_.setProperties(CHR_PROPS_WRITE);
-  command_characteristic_.setPermission(SECMODE_NO_ACCESS, SECMODE_ENC_WITH_MITM);
-  command_characteristic_.setMaxLen(kCommandBytes - 1);
-  command_characteristic_.setWriteCallback(onCommand);
-  if (command_characteristic_.begin() != NRF_SUCCESS) return failInitialization();
-  ack_characteristic_.setProperties(CHR_PROPS_WRITE);
-  ack_characteristic_.setPermission(SECMODE_NO_ACCESS, SECMODE_ENC_WITH_MITM);
-  ack_characteristic_.setMaxLen(kCommandBytes - 1);
-  ack_characteristic_.setWriteCallback(onAck);
-  if (ack_characteristic_.begin() != NRF_SUCCESS) return failInitialization();
-  stats_characteristic_.setProperties(CHR_PROPS_READ);
-  stats_characteristic_.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
-  stats_characteristic_.setMaxLen(128);
-  stats_characteristic_.setReadAuthorizeCallback(onStats);
-  if (stats_characteristic_.begin() != NRF_SUCCESS) return failInitialization();
-#endif
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addService(service_);
   Bluefruit.ScanResponse.addName();
@@ -221,7 +176,6 @@ bool Transport::enable(bool enabled) {
       BLEConnection* connection = Bluefruit.Connection(connectionHandle());
       if (connection) connection->disconnect();
     }
-    __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
     return true;
   }
   disable_pending_ = false;
@@ -249,7 +203,6 @@ bool Transport::beginEnrollment() {
   if (connectionHandle() != BLE_CONN_HANDLE_INVALID) {
     BLEConnection* connection = Bluefruit.Connection(connectionHandle());
     if (connection) connection->disconnect();
-    __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
   }
   if (policy_.hasPeer()) {
     if (!revokePeer()) return false;
@@ -269,17 +222,6 @@ bool Transport::beginEnrollment() {
   return true;
 }
 
-bool Transport::processAck(const char* bytes, size_t length) {
-  Ack ack{};
-  if (!parseAck(bytes, length, ack)) return false;
-  const bool acknowledged = log_queue_ && log_queue_->acknowledge(ack.boot_nonce, ack.sequence);
-  if (acknowledged) {
-    delivery_.acknowledged();
-    __atomic_store_n(&complete_record_sent_, false, __ATOMIC_RELEASE);
-  }
-  return acknowledged;
-}
-
 void Transport::onConnect(uint16_t handle) {
   if (instance_) instance_->callback_events_.postConnect(handle);
 }
@@ -292,36 +234,6 @@ void Transport::onSecured(uint16_t handle) {
   if (instance_) instance_->callback_events_.postSecured(handle);
 }
 
-void Transport::onCommand(uint16_t handle, BLECharacteristic*, uint8_t* data, uint16_t length) {
-  if (!instance_ || !__atomic_load_n(&instance_->secured_, __ATOMIC_ACQUIRE) || !instance_->authorizedAndSecured(handle) || length == 0 ||
-      length >= kCommandBytes) return;
-  if (length >= 4 && memcmp(data, "ack ", 4) == 0) return;
-  instance_->command_ingress_.submitCommand(reinterpret_cast<const char*>(data), length);
-}
-
-void Transport::onAck(uint16_t handle, BLECharacteristic*, uint8_t* data, uint16_t length) {
-  if (!instance_ || !__atomic_load_n(&instance_->secured_, __ATOMIC_ACQUIRE) || !instance_->authorizedAndSecured(handle) || !length ||
-      length >= kCommandBytes) return;
-  instance_->ack_ingress_.submit(reinterpret_cast<const char*>(data), length);
-}
-
-void Transport::onStats(uint16_t handle, BLECharacteristic*, ble_gatts_evt_read_t* request) {
-  if (!instance_ || !instance_->authorizedAndSecured(handle)) return;
-  char buffer[128]{};
-  const StatsValues stats = instance_->stats_snapshot_.read();
-  const uint16_t length = static_cast<uint16_t>(formatStats(stats, buffer, sizeof(buffer)));
-  if (request->offset > length) return;
-  ble_gatts_rw_authorize_reply_params_t reply{};
-  reply.type = BLE_GATTS_AUTHORIZE_TYPE_READ;
-  reply.params.read.gatt_status = BLE_GATT_STATUS_SUCCESS;
-  reply.params.read.update = 1;
-  reply.params.read.len = length - request->offset;
-  reply.params.read.offset = request->offset;
-  reply.params.read.p_data = reinterpret_cast<uint8_t*>(buffer + request->offset);
-  sd_ble_gatts_rw_authorize_reply(handle, &reply);
-}
-
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
 void Transport::onCoCBLEEvent(ble_evt_t* event) {
   if (instance_ && event) instance_->coc_server_.event(*event);
 }
@@ -373,7 +285,6 @@ void Transport::cocSchedule(uint32_t delay_ms, bool enabled) {
   t.coc_timer_.setPeriod(delay_ms ? delay_ms : 1);
   t.coc_timer_.start();
 }
-#endif
 
 bool Transport::onPasskey(uint16_t handle, uint8_t const passkey[6], bool match_request) {
   if (!instance_ || match_request ||
@@ -389,18 +300,12 @@ void Transport::onPairComplete(uint16_t handle, uint8_t auth_status) {
 }
 
 bool Transport::takeCommand(char* destination, size_t capacity) {
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
   return coc_server_.takeCommand(destination, capacity);
-#else
-  return command_ingress_.takeCommand(destination, capacity);
-#endif
 }
 
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
 bool Transport::replyCoC(const uint8_t* bytes, size_t length) {
   return coc_server_.reply(bytes, length, static_cast<uint32_t>(millis()));
 }
-#endif
 
 size_t Transport::writeLog(const uint8_t* bytes, size_t length) {
   if (!enabled_) return length;
@@ -419,9 +324,7 @@ size_t Transport::writeLog(const uint8_t* bytes, size_t length) {
         unavailable_line_bytes_ = 0;
       }
     } else line_buffer_->write(bytes[index]);
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
     if (bytes[index] == '\n') cocWake();
-#endif
   }
   return length;
 }
@@ -433,12 +336,7 @@ void Transport::service() {
   if (callback_events_.takeDisconnect(event_handle) && connectionHandle() == event_handle) {
     setConnectionHandle(BLE_CONN_HANDLE_INVALID);
     admission_.disconnected(event_handle);
-    __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
-    delivery_.disconnected();
-    __atomic_store_n(&complete_record_sent_, false, __ATOMIC_RELEASE);
     if (enrollment_handle_ == event_handle) enrollment_handle_ = BLE_CONN_HANDLE_INVALID;
-    command_ingress_.clear();
-    ack_length_ = 0;
     if (log_queue_) log_queue_->restartHead();
   }
   if (callback_events_.takeConnect(event_handle)) {
@@ -465,7 +363,6 @@ void Transport::service() {
       if (connection) connection->disconnect();
     } else {
       setConnectionHandle(event_handle);
-      __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
       connected_at_ = millis();
       admission_.connected(event_handle, connected_at_);
       if (enrolling) {
@@ -493,7 +390,6 @@ void Transport::service() {
   if (disable_pending_ && callback_events_.safeToReleaseQueue(enabled_, connectionHandle(), admission_.pending())) {
     if (line_buffer_) line_buffer_->reset();
     releaseQueue();
-    __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
     disable_pending_ = false;
   }
   if (!enabled_) return;
@@ -547,7 +443,6 @@ void Transport::service() {
           if (completed_handle == connectionHandle()) disable_pending_ = true;
           if (connection->secured()) {
             admission_.authorize(handle, identity, identity);
-            __atomic_store_n(&secured_, true, __ATOMIC_RELEASE);
           }
           Serial.println("Observer BLE peer pinned; enrollment closed.");
         }
@@ -557,7 +452,6 @@ void Transport::service() {
   if (callback_events_.takeSecured(event_handle) && connectionHandle() == event_handle &&
       !policy_.enrollmentOpen(millis())) {
     const bool allowed = authorizedAndSecured(event_handle);
-    __atomic_store_n(&secured_, allowed, __ATOMIC_RELEASE);
     if (allowed) {
       BLEConnection* connection = Bluefruit.Connection(event_handle);
       if (connection) {
@@ -584,61 +478,16 @@ void Transport::service() {
     log_queue_->setBootNonce(boot_nonce_);
   }
   if (policy_.enrollmentOpen(millis())) {
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
     coc_server_.close();
     coc_server_.service(log_queue_, boot_nonce_, static_cast<uint32_t>(millis()));
-#endif
     return;
   }
-#if defined(SENSECAP_OBSERVER_COC_CHANNELS)
   if (!enabled_) {
     coc_server_.close();
     coc_server_.service(static_cast<Queue*>(nullptr), 0, static_cast<uint32_t>(millis()));
     return;
   }
   coc_server_.service(log_queue_, boot_nonce_, static_cast<uint32_t>(millis()));
-  return;
-#else
-  if (!ack_length_) ack_ingress_.take(ack_, sizeof(ack_), ack_length_);
-  if (ack_length_) { processAck(ack_, ack_length_); ack_length_ = 0; }
-  const uint16_t handle = connectionHandle();
-  if (!enabled_ || !nonce_ready_ || !log_queue_ || !__atomic_load_n(&secured_, __ATOMIC_ACQUIRE) || !authorizedAndSecured(handle) ||
-      !log_characteristic_.notifyEnabled(handle) || log_queue_->empty()) return;
-  BLEConnection* connection = Bluefruit.Connection(handle);
-  if (!connection) return;
-  const uint16_t mtu = connection->getMtu();
-  if (mtu < 23) return;
-  const size_t notification_bytes = std::min<size_t>(kNotificationBytes, mtu - 3);
-  const unsigned long now = millis();
-  if (!delivery_.maySend(now)) return;
-  if (__atomic_load_n(&complete_record_sent_, __ATOMIC_ACQUIRE)) {
-    log_queue_->restartHead();
-    delivery_.restartWholeRecord();
-    __atomic_store_n(&complete_record_sent_, false, __ATOMIC_RELEASE);
-  }
-  RecordFragment fragment;
-  if (!log_queue_->peek(fragment, notification_bytes - kFrameHeaderBytes)) return;
-  uint8_t notification[kNotificationBytes];
-  const size_t encoded = encodeFrame(fragment.boot_nonce, fragment.sequence, fragment.total_length,
-                                     fragment.offset, fragment.bytes, fragment.length,
-                                     notification, sizeof(notification));
-  if (!encoded) return;
-  delivery_.attempted(now);
-  if (log_characteristic_.notify(handle, notification, encoded)) {
-    if (!log_queue_->consume(fragment.boot_nonce, fragment.sequence, fragment.length)) return;
-    const bool record_complete = (fragment.offset + fragment.length) == fragment.total_length;
-    __atomic_store_n(&complete_record_sent_, record_complete, __ATOMIC_RELEASE);
-    delivery_.fragmentSent(record_complete);
-  } else {
-    // This <=20-byte value fits one ATT notification at the minimum MTU.
-    // A rejected notify accepted no fragment: retain the unsent cursor rather
-    // than replaying its accepted prefix. Disconnect and ACK timeout still
-    // restart the whole record; consume remains success-only.
-    ++failed_notifications_;
-    delivery_.fragmentFailed();
-    __atomic_store_n(&complete_record_sent_, false, __ATOMIC_RELEASE);
-  }
-#endif
 }
 
 size_t LogMirror::write(uint8_t byte) { return transport.writeLog(&byte, 1); }
@@ -660,7 +509,6 @@ bool Transport::closeEnrollment() {
   }
   enrollment_handle_ = BLE_CONN_HANDLE_INVALID;
   if (closing_handle != BLE_CONN_HANDLE_INVALID) disable_pending_ = true;
-  __atomic_store_n(&secured_, false, __ATOMIC_RELEASE);
   Bluefruit.Advertising.stop();
   Serial.println("Observer BLE enrollment closed.");
   return true;
@@ -682,7 +530,7 @@ void Transport::releaseQueue() {
 }
 
 void Transport::updateStatsSnapshot() {
-  stats_snapshot_.publish(evictedRecords(), evictedBytes(), truncatedRecords(), truncatedBytes(), failedNotifications(),
+  stats_snapshot_.publish(evictedRecords(), evictedBytes(), truncatedRecords(), truncatedBytes(), /* failed= is always 0; kept so the stats string stays stable */ 0,
                           prequeue_unavailable_records_ + (log_queue_ ? log_queue_->unavailableRecords() : 0),
                           prequeue_unavailable_bytes_ + (log_queue_ ? log_queue_->unavailableBytes() : 0));
 }
