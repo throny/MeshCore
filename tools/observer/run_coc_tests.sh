@@ -76,10 +76,10 @@ version_of() {
   sed -n '/^#ifndef FIRMWARE_VERSION/,/^#endif/p' "$root/examples/simple_repeater/MyMesh.h" \
     | { cat; echo FIRMWARE_VERSION; } | g++ -E -P -x c++ "$@" - | tr -d '[:space:]'
 }
-[ "$(version_of)" = '"v1.18.0-obs544-dev"' ] || fail "default version"
-[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=0)" = '"v1.18.0-obs544-dev"' ] || fail "version with 0 channels"
-[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=1)" = '"v1.18.0-coc-dev"' ] || fail "version with 1 channel"
-[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=2)" = '"v1.18.0-coc-dev"' ] || fail "version with 2 channels"
+[ "$(version_of)" = '"v1.19.0-obs544-dev"' ] || fail "default version"
+[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=0)" = '"v1.19.0-obs544-dev"' ] || fail "version with 0 channels"
+[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=1)" = '"v1.19.0-coc-dev"' ] || fail "version with 1 channel"
+[ "$(version_of -DSENSECAP_OBSERVER_COC_CHANNELS=2)" = '"v1.19.0-coc-dev"' ] || fail "version with 2 channels"
 [ "$(version_of '-DFIRMWARE_VERSION="custom"')" = '"custom"' ] || fail "explicit version"
 [ "$(version_of '-DFIRMWARE_VERSION="v1.18.0-coc.2"')" = '"v1.18.0-coc.2"' ] || fail "tag version"
 ok "firmware version selection"
