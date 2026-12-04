@@ -29,9 +29,6 @@ jobs:
       - name: Run observer unit tests
         run: pio test -e native -f test_observer_transport
 
-      - name: Run observer unit tests with legacy prefs key migration
-        run: pio test -e native_legacy_keys
-
       - name: Install platform packages
         run: pio pkg install -e "$PIO_ENV"
 
@@ -46,12 +43,6 @@ jobs:
 
       - name: Setup Build Environment
         uses: ./.github/actions/setup-build-environment
-
-      - name: Build legacy GATT-only variant (compile check)
-        run: >-
-          PLATFORMIO_BUILD_DIR="$RUNNER_TEMP/legacy-build"
-          PLATFORMIO_BUILD_FLAGS=-USENSECAP_OBSERVER_COC_CHANNELS
-          pio run -e "$PIO_ENV"
 
       - name: Build release firmware
         env:

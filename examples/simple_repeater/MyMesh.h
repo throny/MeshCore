@@ -80,7 +80,7 @@ struct NeighbourInfo {
   #if defined(SENSECAP_OBSERVER_COC_CHANNELS) && SENSECAP_OBSERVER_COC_CHANNELS > 0
     #define FIRMWARE_VERSION   "v1.19.0-coc-dev"
   #else
-    #define FIRMWARE_VERSION   "v1.19.0-obs544-dev"
+    #define FIRMWARE_VERSION   "v1.19.0"
   #endif
 #endif
 
