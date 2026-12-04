@@ -4,7 +4,9 @@ name: Upstream compatibility check
 # its tests on top of upstream main and dev. The trial merge happens in the
 # runner. For upstream main only: if the merge is clean and the tests and the
 # firmware build pass, the tested merge commit is pushed to observer-coc by the
-# separate publish job. dev is check-only.
+# separate publish job. dev is check-only. The release job then tags
+# observer-coc as vX.Y.Z-coc.1 once per new upstream repeater release and
+# starts the release build.
 # Scheduled workflows run from the default branch, which is observer-coc.
 
 on:
@@ -275,3 +277,49 @@ jobs:
             echo
             echo "Tests and firmware build ran on this exact merge in the check job. Pushes made with the workflow token do not start other workflows."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Release observer build for a new upstream repeater version
+    needs: publish
+    # Runs after publish (or when nothing was published) and also covers merges
+    # done by hand. It tags observer-coc once per upstream repeater release.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v6
+        with:
+          ref: observer-coc
+          fetch-depth: 0
+
+      - name: Tag and start the release build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags "$UPSTREAM_URL" 'refs/tags/repeater-v*:refs/tags/upstream/repeater-v*'
+          up=$(git tag -l 'upstream/repeater-v*' --merged HEAD | sort -V | tail -n1)
+          {
+            echo "### Observer release"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$up" ]; then
+            echo "No upstream repeater release tag is contained in observer-coc." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ver="${up#upstream/repeater-}"
+          case "$ver" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::unexpected tag $up"; exit 1 ;; esac
+          if [ -n "$(git tag -l "$ver-coc*")" ]; then
+            echo "Upstream $ver is already released as: $(git tag -l "$ver-coc*" | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tag="$ver-coc.1"
+          export GIT_COMMITTER_NAME=throny GIT_COMMITTER_EMAIL=11830644+throny@users.noreply.github.com
+          git tag -a "$tag" -m "Observer build on upstream repeater $ver" HEAD
+          git push origin "refs/tags/$tag"
+          # Tags pushed with the workflow token do not start workflows;
+          # a workflow_dispatch does.
+          gh workflow run observer-build.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" -f dry_run=false
+          echo "Tagged \`$tag\` on \`$(git rev-parse --short HEAD)\` and started the release build. Flashing stays manual." >> "$GITHUB_STEP_SUMMARY"
